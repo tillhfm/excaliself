@@ -776,3 +776,209 @@ test("CLI exits 2 on invalid flags", () => {
   assert.equal(badTimeoutResult.status, 2)
   assert.match(badTimeoutResult.stderr, /--timeout-ms/)
 })
+
+test("rejects osv_check set to false", async (t) => {
+  const root = createFixture(t, {
+    policy: createValidPolicy({ osv_check: false }),
+  })
+  const report = await runSmokeCheck({ root, healthUrl: null, timeoutMs: 2000 })
+
+  assert.equal(report.ok, false)
+  assert.ok(report.errors.some((e) => e.includes("osv_check")))
+})
+
+test("rejects ghsa_check set to false", async (t) => {
+  const root = createFixture(t, {
+    policy: createValidPolicy({ ghsa_check: false }),
+  })
+  const report = await runSmokeCheck({ root, healthUrl: null, timeoutMs: 2000 })
+
+  assert.equal(report.ok, false)
+  assert.ok(report.errors.some((e) => e.includes("ghsa_check")))
+})
+
+test("rejects quarantine_extractor_required set to false", async (t) => {
+  const root = createFixture(t, {
+    policy: createValidPolicy({ quarantine_extractor_required: false }),
+  })
+  const report = await runSmokeCheck({ root, healthUrl: null, timeoutMs: 2000 })
+
+  assert.equal(report.ok, false)
+  assert.ok(
+    report.errors.some((e) => e.includes("quarantine_extractor_required")),
+  )
+})
+
+test("rejects unicode-escaped internal infrastructure leaks in raw JSON", async (t) => {
+  const policyRaw = `{
+  "upstream": "\\u002fetc\\u002fstacks\\u002fapp",
+  "upstream": "maciekzygmunt/excaliself",
+  "cooldown_days": 5,
+  "osv_check": true,
+  "ghsa_check": true,
+  "quarantine_extractor_required": true,
+  "sandbox_flags": ["--network=none", "--read-only", "--cap-drop=ALL"],
+  "git_flags": ["-c", "core.hooksPath=/dev/null"],
+  "health_path": "/api/health",
+  "allowed_http_statuses": [200]
+}`
+  const policyRoot = createFixture(t, { policyRaw })
+  const policyReport = await runSmokeCheck({
+    root: policyRoot,
+    healthUrl: null,
+    timeoutMs: 2000,
+  })
+
+  assert.equal(policyReport.ok, false)
+  assert.ok(
+    policyReport.errors.some((e) =>
+      e.includes("internal infrastructure metadata"),
+    ),
+  )
+
+  const targetsRaw = `{
+  "targets": ["192\\u002e168\\u002e1\\u002e10"],
+  "targets": [
+    ".hq-fork/**",
+    "Dockerfile",
+    "package.json",
+    "pnpm-lock.yaml",
+    "docker-compose.yaml"
+  ]
+}`
+  const targetsRoot = createFixture(t, { targetsRaw })
+  const targetsReport = await runSmokeCheck({
+    root: targetsRoot,
+    healthUrl: null,
+    timeoutMs: 2000,
+  })
+
+  assert.equal(targetsReport.ok, false)
+  assert.ok(
+    targetsReport.errors.some((e) =>
+      e.includes("internal infrastructure metadata"),
+    ),
+  )
+})
+
+test("rejects duplicate JSON key in policy.json even without leak content", async (t) => {
+  const policyRaw = `{
+  "upstream": "maciekzygmunt/excaliself",
+  "cooldown_days": 5,
+  "cooldown_days": 5,
+  "osv_check": true,
+  "ghsa_check": true,
+  "quarantine_extractor_required": true,
+  "sandbox_flags": ["--network=none", "--read-only", "--cap-drop=ALL"],
+  "git_flags": ["-c", "core.hooksPath=/dev/null"],
+  "health_path": "/api/health",
+  "allowed_http_statuses": [200]
+}`
+  const root = createFixture(t, { policyRaw })
+  const report = await runSmokeCheck({ root, healthUrl: null, timeoutMs: 2000 })
+
+  assert.equal(report.ok, false)
+  assert.ok(
+    report.errors.some((e) =>
+      e.includes("policy.json contains duplicate JSON key: cooldown_days"),
+    ),
+  )
+  assert.equal(
+    report.errors.some((e) => e.includes("internal infrastructure metadata")),
+    false,
+  )
+})
+
+test("rejects unexpected key in targets.json", async (t) => {
+  const root = createFixture(t, {
+    targets: {
+      targets: [
+        ".hq-fork/**",
+        "Dockerfile",
+        "package.json",
+        "pnpm-lock.yaml",
+        "docker-compose.yaml",
+      ],
+      extra_key: true,
+    },
+  })
+  const report = await runSmokeCheck({ root, healthUrl: null, timeoutMs: 2000 })
+
+  assert.equal(report.ok, false)
+  assert.ok(
+    report.errors.some((e) =>
+      e.includes("targets.json contains unexpected key: extra_key"),
+    ),
+  )
+})
+
+test("rejects duplicate entry in targets array", async (t) => {
+  const root = createFixture(t, {
+    targets: {
+      targets: [
+        ".hq-fork/**",
+        "Dockerfile",
+        "Dockerfile",
+        "package.json",
+        "pnpm-lock.yaml",
+        "docker-compose.yaml",
+      ],
+    },
+  })
+  const report = await runSmokeCheck({ root, healthUrl: null, timeoutMs: 2000 })
+
+  assert.equal(report.ok, false)
+  assert.ok(
+    report.errors.some((e) => e.includes("duplicate target entry: Dockerfile")),
+  )
+})
+
+test("does not follow HTTP 302 redirects during --health-url check", async (t) => {
+  let redirectTargetHits = 0
+  const server = http.createServer((req, res) => {
+    if (req.url === "/api/health") {
+      res.writeHead(302, { location: "/ok" })
+      res.end()
+      return
+    }
+    if (req.url === "/ok") {
+      redirectTargetHits += 1
+      res.writeHead(200, { "content-type": "application/json" })
+      res.end(JSON.stringify({ status: 200 }))
+      return
+    }
+    res.writeHead(404)
+    res.end()
+  })
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve))
+  t.after(async () => {
+    await new Promise((resolve) => server.close(resolve))
+  })
+
+  const address = server.address()
+  const redirectUrl = `http://127.0.0.1:${address.port}/api/health`
+  const root = createFixture(t)
+  const report = await runSmokeCheck({
+    root,
+    healthUrl: redirectUrl,
+    timeoutMs: 2000,
+  })
+
+  assert.equal(report.ok, false)
+  assert.equal(report.healthCheck, "failed")
+  assert.ok(report.errors.some((e) => e.includes("HTTP 302")))
+  assert.equal(redirectTargetHits, 0)
+})
+
+test("rejects Dockerfile without FROM instruction", async (t) => {
+  const root = createFixture(t, {
+    dockerfile: "WORKDIR /app\nRUN echo ok\n",
+  })
+  const report = await runSmokeCheck({ root, healthUrl: null, timeoutMs: 2000 })
+  const dockerfileCheck = report.checks.find((c) => c.name === "dockerfile")
+
+  assert.equal(report.ok, false)
+  assert.equal(dockerfileCheck?.ok, false)
+  assert.ok(report.errors.some((e) => e.includes("FROM")))
+})
