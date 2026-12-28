@@ -4,13 +4,17 @@ import { fileURLToPath } from "node:url"
 
 const SEMVER_RE =
   /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/
-const REPO_SLUG_RE = /^[a-zA-Z0-9._-]+\/[a-zA-Z0-9._-]+$/
 const TARGET_SEGMENT_RE = /^[A-Za-z0-9._-]+$/
 const INTERNAL_LEAK_RE =
   /(?:^|[^a-z0-9-])(?:home|lan|local|internal)\.[a-z0-9.-]+|\.(?:home|lan|local|internal)(?:$|[^a-z0-9-])|https?:\/\/|\/(?:etc|var|home|root|srv|opt)\//i
+const INTERNAL_HOST_TAG_RE =
+  /(?:^|[^a-z0-9_])[a-z]{2,12}-\d{1,3}(?:-[a-z0-9]+)*(?:$|[^a-z0-9_])/i
 const PRIVATE_IP_RE =
-  /(?:^|[^0-9.])(?:10\.\d{1,3}\.\d{1,3}\.\d{1,3}|127\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})(?:[^0-9.]|$)/
+  /(?:^|[^0-9.])(?:10\.\d{1,3}\.|100\.|127\.\d{1,3}\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)/
 
+const EXPECTED_UPSTREAM = "maciekzygmunt/excaliself"
+const EXPECTED_HEALTH_PATH = "/api/health"
+const EXPECTED_ALLOWED_HTTP_STATUSES = [200]
 const REQUIRED_SANDBOX_FLAGS = [
   "--network=none",
   "--read-only",
@@ -18,6 +22,14 @@ const REQUIRED_SANDBOX_FLAGS = [
 ]
 const REQUIRED_GIT_FLAGS = ["-c", "core.hooksPath=/dev/null"]
 const ALLOWED_TARGET_GLOB = ".hq-fork/**"
+const EXPECTED_TARGETS = [
+  ALLOWED_TARGET_GLOB,
+  "Dockerfile",
+  "package.json",
+  "pnpm-lock.yaml",
+  "docker-compose.yaml",
+]
+const EXPECTED_TARGETS_SET = new Set(EXPECTED_TARGETS)
 const ALLOWED_POLICY_KEYS = new Set([
   "upstream",
   "cooldown_days",
@@ -60,14 +72,15 @@ function arraysEqual(actual, expected) {
   )
 }
 
-function readJsonFile(filePath, label) {
-  let raw
+function readRawFile(filePath, label) {
   try {
-    raw = fs.readFileSync(filePath, "utf8")
+    return fs.readFileSync(filePath, "utf8")
   } catch (error) {
     throw new Error(`${label} cannot be read: ${error.code ?? error.message}`)
   }
+}
 
+function parseJsonObject(raw, label) {
   let parsed
   try {
     parsed = JSON.parse(raw)
@@ -81,6 +94,64 @@ function readJsonFile(filePath, label) {
   return parsed
 }
 
+function readJsonFile(filePath, label) {
+  const raw = readRawFile(filePath, label)
+  return parseJsonObject(raw, label)
+}
+
+function findDuplicateJsonKeys(raw) {
+  const duplicates = []
+  const stack = []
+
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i]
+    if (ch === " " || ch === "\t" || ch === "\n" || ch === "\r") {
+      continue
+    }
+
+    if (ch === '"') {
+      const start = i
+      i += 1
+      while (i < raw.length) {
+        if (raw[i] === "\\") {
+          i += 2
+          continue
+        }
+        if (raw[i] === '"') {
+          break
+        }
+        i += 1
+      }
+      const frame = stack[stack.length - 1]
+      if (frame?.type === "object" && frame.expectKey) {
+        const key = JSON.parse(raw.slice(start, i + 1))
+        if (frame.keys.has(key)) {
+          duplicates.push(key)
+        } else {
+          frame.keys.add(key)
+        }
+        frame.expectKey = false
+      }
+      continue
+    }
+
+    if (ch === "{") {
+      stack.push({ type: "object", keys: new Set(), expectKey: true })
+    } else if (ch === "[") {
+      stack.push({ type: "array" })
+    } else if (ch === "}" || ch === "]") {
+      stack.pop()
+    } else if (ch === ",") {
+      const frame = stack[stack.length - 1]
+      if (frame?.type === "object") {
+        frame.expectKey = true
+      }
+    }
+  }
+
+  return duplicates
+}
+
 function isValidHttpUrl(value) {
   if (typeof value !== "string" || value.length === 0) {
     return false
@@ -91,42 +162,6 @@ function isValidHttpUrl(value) {
   } catch {
     return false
   }
-}
-
-function isValidUpstream(value) {
-  if (typeof value !== "string" || !REPO_SLUG_RE.test(value)) {
-    return false
-  }
-  if (value.includes("..")) {
-    return false
-  }
-  const [owner, repo] = value.split("/")
-  return owner !== "." && repo !== "."
-}
-
-function isValidHealthPath(value) {
-  if (typeof value !== "string" || value.length === 0) {
-    return false
-  }
-  if (!value.startsWith("/") || value.startsWith("//")) {
-    return false
-  }
-  if (
-    value.includes("..") ||
-    value.includes("\\") ||
-    value.includes("://") ||
-    hasWhitespaceOrControlChar(value)
-  ) {
-    return false
-  }
-  return true
-}
-
-function isAllowedHttpStatus(code) {
-  return (
-    Number.isInteger(code) &&
-    ((code >= 200 && code <= 299) || code === 302 || code === 307)
-  )
 }
 
 function collectStrings(value, out = []) {
@@ -144,17 +179,36 @@ function collectStrings(value, out = []) {
   return out
 }
 
+function normalizeRawForLeakScan(value) {
+  return value
+    .replace(/\\\//g, "/")
+    .replace(/\\u([0-9a-fA-F]{4})/g, (_match, hex) =>
+      String.fromCharCode(Number.parseInt(hex, 16)),
+    )
+}
+
+function matchesLeakPattern(value) {
+  return (
+    INTERNAL_LEAK_RE.test(value) ||
+    INTERNAL_HOST_TAG_RE.test(value) ||
+    PRIVATE_IP_RE.test(value)
+  )
+}
+
 function hasInternalInfrastructureLeak(value) {
-  return INTERNAL_LEAK_RE.test(value) || PRIVATE_IP_RE.test(value)
+  return (
+    matchesLeakPattern(value) ||
+    matchesLeakPattern(normalizeRawForLeakScan(value))
+  )
 }
 
 function checkPolicy(root) {
   const errors = []
   const filePath = path.join(root, ".hq-fork", "policy.json")
-  let policy = null
+  let raw = ""
 
   try {
-    policy = readJsonFile(filePath, ".hq-fork/policy.json")
+    raw = readRawFile(filePath, ".hq-fork/policy.json")
   } catch (error) {
     return {
       ok: false,
@@ -162,6 +216,29 @@ function checkPolicy(root) {
       errors: [error.message],
       policy: null,
     }
+  }
+
+  if (hasInternalInfrastructureLeak(raw)) {
+    errors.push(
+      "policy.json raw content must not contain internal infrastructure metadata",
+    )
+  }
+
+  let policy = null
+  try {
+    policy = parseJsonObject(raw, ".hq-fork/policy.json")
+  } catch (error) {
+    errors.push(error.message)
+    return {
+      ok: false,
+      detail: errors.join("; "),
+      errors,
+      policy: null,
+    }
+  }
+
+  for (const duplicateKey of findDuplicateJsonKeys(raw)) {
+    errors.push(`policy.json contains duplicate JSON key: ${duplicateKey}`)
   }
 
   for (const key of Object.keys(policy)) {
@@ -185,8 +262,8 @@ function checkPolicy(root) {
     }
   }
 
-  if (!isValidUpstream(policy.upstream)) {
-    errors.push("policy.upstream must match owner/repo without path traversal")
+  if (policy.upstream !== EXPECTED_UPSTREAM) {
+    errors.push(`policy.upstream must equal ${EXPECTED_UPSTREAM}`)
   }
   if (!Number.isInteger(policy.cooldown_days) || policy.cooldown_days < 5) {
     errors.push("policy.cooldown_days must be an integer >= 5")
@@ -213,21 +290,15 @@ function checkPolicy(root) {
     )
   }
 
-  if (!isValidHealthPath(policy.health_path)) {
-    errors.push(
-      "policy.health_path must be a relative path starting with / without .. or whitespace",
-    )
+  if (policy.health_path !== EXPECTED_HEALTH_PATH) {
+    errors.push(`policy.health_path must equal ${EXPECTED_HEALTH_PATH}`)
   }
 
   if (
-    !Array.isArray(policy.allowed_http_statuses) ||
-    policy.allowed_http_statuses.length === 0 ||
-    !policy.allowed_http_statuses.every(isAllowedHttpStatus) ||
-    new Set(policy.allowed_http_statuses).size !==
-      policy.allowed_http_statuses.length
+    !arraysEqual(policy.allowed_http_statuses, EXPECTED_ALLOWED_HTTP_STATUSES)
   ) {
     errors.push(
-      "policy.allowed_http_statuses must be a non-empty unique array of 2xx, 302, or 307 status codes",
+      `policy.allowed_http_statuses must equal ${JSON.stringify(EXPECTED_ALLOWED_HTTP_STATUSES)}`,
     )
   }
 
@@ -296,10 +367,10 @@ function validateLiteralTarget(rootReal, entry) {
 function checkTargets(root) {
   const errors = []
   const filePath = path.join(root, ".hq-fork", "targets.json")
-  let data = null
+  let raw = ""
 
   try {
-    data = readJsonFile(filePath, ".hq-fork/targets.json")
+    raw = readRawFile(filePath, ".hq-fork/targets.json")
   } catch (error) {
     return {
       ok: false,
@@ -308,9 +379,40 @@ function checkTargets(root) {
     }
   }
 
+  if (hasInternalInfrastructureLeak(raw)) {
+    errors.push(
+      "targets.json raw content must not contain internal infrastructure metadata",
+    )
+  }
+
+  let data = null
+  try {
+    data = parseJsonObject(raw, ".hq-fork/targets.json")
+  } catch (error) {
+    errors.push(error.message)
+    return {
+      ok: false,
+      detail: errors.join("; "),
+      errors,
+    }
+  }
+
+  for (const duplicateKey of findDuplicateJsonKeys(raw)) {
+    errors.push(`targets.json contains duplicate JSON key: ${duplicateKey}`)
+  }
+
   for (const key of Object.keys(data)) {
     if (key !== "targets") {
       errors.push(`targets.json contains unexpected key: ${key}`)
+    }
+  }
+
+  for (const text of collectStrings(data)) {
+    if (hasInternalInfrastructureLeak(text)) {
+      errors.push(
+        "targets.json must not contain internal infrastructure metadata",
+      )
+      break
     }
   }
 
@@ -342,13 +444,22 @@ function checkTargets(root) {
       }
       seen.add(entry)
 
-      if (entry === ALLOWED_TARGET_GLOB) {
-        continue
+      if (entry !== ALLOWED_TARGET_GLOB) {
+        const literalError = validateLiteralTarget(rootReal, entry)
+        if (literalError) {
+          errors.push(literalError)
+          continue
+        }
       }
 
-      const literalError = validateLiteralTarget(rootReal, entry)
-      if (literalError) {
-        errors.push(literalError)
+      if (!EXPECTED_TARGETS_SET.has(entry)) {
+        errors.push(`target is not in exact allowed target set: ${entry}`)
+      }
+    }
+
+    for (const expected of EXPECTED_TARGETS) {
+      if (!seen.has(expected)) {
+        errors.push(`targets.json is missing required target: ${expected}`)
       }
     }
   }
@@ -540,16 +651,9 @@ export async function runSmokeCheck(options) {
 
   let healthCheck = "skipped"
   if (options.healthUrl !== null) {
-    const policyStatuses = policyResult.policy?.allowed_http_statuses
-    const allowedStatuses =
-      Array.isArray(policyStatuses) &&
-      policyStatuses.length > 0 &&
-      policyStatuses.every(isAllowedHttpStatus)
-        ? policyStatuses
-        : [200]
     const healthResult = await checkHealthUrl(
       options.healthUrl,
-      allowedStatuses,
+      EXPECTED_ALLOWED_HTTP_STATUSES,
       options.timeoutMs,
     )
     healthCheck = healthResult.ok ? "passed" : "failed"
