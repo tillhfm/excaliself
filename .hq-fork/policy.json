@@ -1,0 +1,11 @@
+{
+  "upstream": "maciekzygmunt/excaliself",
+  "cooldown_days": 5,
+  "osv_check": true,
+  "ghsa_check": true,
+  "quarantine_extractor_required": true,
+  "sandbox_flags": ["--network=none", "--read-only", "--cap-drop=ALL"],
+  "git_flags": ["-c", "core.hooksPath=/dev/null"],
+  "health_path": "/api/health",
+  "allowed_http_statuses": [200]
+}
