@@ -1,0 +1,9 @@
+{
+  "targets": [
+    ".hq-fork/**",
+    "Dockerfile",
+    "package.json",
+    "pnpm-lock.yaml",
+    "docker-compose.yaml"
+  ]
+}
